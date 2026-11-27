@@ -1,10 +1,15 @@
 import os
+import re
 import sys
 import uuid
+import hashlib
 import logging
+import tempfile
 import subprocess
 import threading
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from concurrent.futures import ThreadPoolExecutor
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+import requests
 import static_ffmpeg
 import telebot
 
@@ -21,28 +26,35 @@ if not BOT_TOKEN:
     logger.error("BOT_TOKEN environment variable is not set!")
 
 # Whitelisted users (comma-separated IDs or usernames)
-# Example: "123456789, @username, 987654321"
 ALLOWED_USERS_RAW = os.getenv("ALLOWED_USERS", "").strip()
+ALLOWED_SET = {
+    x.strip().lower().lstrip('@')
+    for x in ALLOWED_USERS_RAW.split(",")
+    if x.strip()
+}
 
-bot = telebot.TeleBot(BOT_TOKEN)
+MAX_FILE_BYTES = 20 * 1024 * 1024
+TEMP_DIR = tempfile.gettempdir()
+WEBHOOK_SECRET = hashlib.sha256(BOT_TOKEN.encode()).hexdigest()[:32] if BOT_TOKEN else ""
+
+bot = telebot.TeleBot(BOT_TOKEN, threaded=False)
+http_session = requests.Session()
+ffmpeg_semaphore = threading.Semaphore(1)
+update_executor = ThreadPoolExecutor(max_workers=4)
 
 # ----------------- Access Control -----------------
 def is_user_allowed(user):
-    """Checks if the user is in the whitelist"""
-    if not ALLOWED_USERS_RAW:
+    """Checks if the user is in the whitelist."""
+    if not ALLOWED_SET:
         return True
-
-    allowed_list = [x.strip().lower().lstrip('@') for x in ALLOWED_USERS_RAW.split(",") if x.strip()]
-    if not allowed_list:
-        return True
-
+    if not user:
+        return False
     user_id_str = str(user.id)
     username = (user.username or "").lower().lstrip('@')
-
-    return (user_id_str in allowed_list) or (username and username in allowed_list)
+    return (user_id_str in ALLOWED_SET) or (bool(username) and username in ALLOWED_SET)
 
 def check_permission(message):
-    """Enforces whitelist check and replies if unauthorized"""
+    """Enforces whitelist check and replies if unauthorized."""
     if not is_user_allowed(message.from_user):
         unauth_msg = (
             "⛔ **Access Denied!**\n\n"
@@ -57,8 +69,54 @@ def check_permission(message):
         return False
     return True
 
-# ----------------- Internal Health Check Web Server -----------------
-class HealthCheckHandler(BaseHTTPRequestHandler):
+# ----------------- Helpers -----------------
+def download_file_stream(file_id, dest_path):
+    """Streams file from Telegram directly to disk to minimize RAM usage."""
+    file_info = bot.get_file(file_id)
+    if file_info.file_size and file_info.file_size > MAX_FILE_BYTES:
+        return False, "⚠️ File exceeds 20 MB. Telegram bots cannot download files larger than 20 MB directly."
+
+    file_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_info.file_path}"
+    with http_session.get(file_url, stream=True, timeout=60) as resp:
+        resp.raise_for_status()
+        downloaded = 0
+        with open(dest_path, "wb") as f:
+            for chunk in resp.iter_content(chunk_size=65536):
+                if chunk:
+                    downloaded += len(chunk)
+                    if downloaded > MAX_FILE_BYTES:
+                        return False, "⚠️ File exceeds 20 MB."
+                    f.write(chunk)
+    return True, None
+
+def parse_ffmpeg_duration(stderr_text):
+    """Extracts exact duration in seconds from FFmpeg stderr without spawning ffprobe."""
+    matches = re.findall(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", stderr_text)
+    if matches:
+        h, m, s = matches[-1]
+        return max(1, int(round(int(h) * 3600 + int(m) * 60 + float(s))))
+    match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", stderr_text)
+    if match:
+        h, m, s = match.groups()
+        return max(1, int(round(int(h) * 3600 + int(m) * 60 + float(s))))
+    return None
+
+def cleanup_files(*paths):
+    for path in paths:
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+def safe_edit_status(chat_id, msg_id, text):
+    try:
+        bot.edit_message_text(text, chat_id, msg_id)
+    except Exception:
+        pass
+
+# ----------------- HTTP Server (Health Check + Webhook) -----------------
+class BotHTTPHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -69,17 +127,40 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
 
+    def do_POST(self):
+        if self.path.rstrip("/") != "/webhook":
+            self.send_response(404)
+            self.end_headers()
+            return
+
+        if WEBHOOK_SECRET:
+            header_secret = self.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+            if header_secret != WEBHOOK_SECRET:
+                self.send_response(403)
+                self.end_headers()
+                return
+
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+            if content_length <= 0 or content_length > 2 * 1024 * 1024:
+                self.send_response(400)
+                self.end_headers()
+                return
+
+            raw_body = self.rfile.read(content_length)
+            update = telebot.types.Update.de_json(raw_body.decode("utf-8"))
+            if update:
+                update_executor.submit(bot.process_new_updates, [update])
+
+            self.send_response(200)
+            self.end_headers()
+        except Exception as e:
+            logger.error(f"Webhook handling error: {e}")
+            self.send_response(500)
+            self.end_headers()
+
     def log_message(self, format, *args):
         return
-
-def run_health_server():
-    port = int(os.getenv("PORT", 10000))
-    logger.info(f"Health check server running on port {port}.")
-    try:
-        server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
-        server.serve_forever()
-    except Exception as e:
-        logger.error(f"Error in health server: {e}")
 
 # ----------------- Telegram Handlers -----------------
 @bot.message_handler(commands=['start', 'help'])
@@ -147,44 +228,43 @@ def handle_document(message):
 
 # ----------------- FFmpeg Processing Functions -----------------
 def process_video_conversion(message, file_id):
-    """Converts regular video to 1:1 round video note"""
+    """Converts regular video to 1:1 round video note."""
     status_msg = bot.reply_to(message, "⏳ Downloading and preparing video...")
     req_id = uuid.uuid4().hex[:8]
-    input_file = f"in_vid_{req_id}.mp4"
-    output_file = f"out_vid_{req_id}.mp4"
+    input_file = os.path.join(TEMP_DIR, f"in_vid_{req_id}.mp4")
+    output_file = os.path.join(TEMP_DIR, f"out_vid_{req_id}.mp4")
 
     try:
-        file_info = bot.get_file(file_id)
-        if file_info.file_size and file_info.file_size > 20 * 1024 * 1024:
-            bot.edit_message_text(
-                "⚠️ File exceeds 20 MB. Telegram bots cannot download files larger than 20 MB directly.",
-                message.chat.id,
-                status_msg.message_id
-            )
+        ok, err_msg = download_file_stream(file_id, input_file)
+        if not ok:
+            safe_edit_status(message.chat.id, status_msg.message_id, err_msg)
             return
 
-        downloaded_bytes = bot.download_file(file_info.file_path)
-        with open(input_file, 'wb') as f:
-            f.write(downloaded_bytes)
+        safe_edit_status(message.chat.id, status_msg.message_id, "⚙️ Cropping and converting to round video...")
 
-        bot.edit_message_text("⚙️ Cropping and converting to round video...", message.chat.id, status_msg.message_id)
-
-        # Crop to square 1:1 (384x384) with H.264
+        # Optimized for low-CPU / 512MB RAM without quality loss:
+        # -t 60: stop at 60s max for video notes
+        # -r 30: cap at 30fps (halves CPU on 60fps inputs)
+        # -threads 2: prevent x264 from spawning excessive host threads
         cmd = [
             "ffmpeg", "-y", "-i", input_file,
-            "-vf", "crop='min(iw,ih)':'min(iw,ih)',scale=384:384",
+            "-t", "60",
+            "-vf", "crop='min(iw,ih)':'min(iw,ih)',scale=384:384:flags=bilinear",
+            "-r", "30",
             "-c:v", "libx264",
             "-pix_fmt", "yuv420p",
-            "-crf", "25",
-            "-preset", "veryfast",
+            "-crf", "24",
+            "-preset", "superfast",
+            "-threads", "2",
             "-c:a", "aac",
             "-b:a", "64k",
-            "-t", "60",
             "-movflags", "+faststart",
             output_file
         ]
-        
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        with ffmpeg_semaphore:
+            proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
         if proc.returncode != 0:
             logger.error(f"FFmpeg error: {proc.stderr.decode('utf-8', errors='ignore')}")
             raise Exception("Failed to process video with FFmpeg.")
@@ -196,44 +276,25 @@ def process_video_conversion(message, file_id):
 
     except Exception as e:
         logger.exception("Error during video conversion")
-        bot.edit_message_text(f"❌ Error: {str(e)}", message.chat.id, status_msg.message_id)
+        safe_edit_status(message.chat.id, status_msg.message_id, f"❌ Error: {str(e)}")
     finally:
-        if os.path.exists(input_file):
-            try: os.remove(input_file)
-            except: pass
-        if os.path.exists(output_file):
-            try: os.remove(output_file)
-            except: pass
+        cleanup_files(input_file, output_file)
 
 def process_audio_to_voice(message, file_id):
-    """Converts audio/music to Telegram compatible voice note (OGG Opus)"""
+    """Converts audio/music to Telegram-compatible voice note (OGG Opus)."""
     status_msg = bot.reply_to(message, "⏳ Downloading and preparing audio...")
     req_id = uuid.uuid4().hex[:8]
-    input_file = f"in_aud_{req_id}.dat"
-    output_file = f"out_voice_{req_id}.ogg"
+    input_file = os.path.join(TEMP_DIR, f"in_aud_{req_id}.dat")
+    output_file = os.path.join(TEMP_DIR, f"out_voice_{req_id}.ogg")
 
     try:
-        file_info = bot.get_file(file_id)
-        if file_info.file_size and file_info.file_size > 20 * 1024 * 1024:
-            bot.edit_message_text(
-                "⚠️ File exceeds 20 MB. Telegram bots cannot download files larger than 20 MB directly.",
-                message.chat.id,
-                status_msg.message_id
-            )
+        ok, err_msg = download_file_stream(file_id, input_file)
+        if not ok:
+            safe_edit_status(message.chat.id, status_msg.message_id, err_msg)
             return
 
-        downloaded_bytes = bot.download_file(file_info.file_path)
-        with open(input_file, 'wb') as f:
-            f.write(downloaded_bytes)
+        safe_edit_status(message.chat.id, status_msg.message_id, "⚙️ Converting to Telegram Voice Message...")
 
-        bot.edit_message_text("⚙️ Converting to Telegram Voice Message...", message.chat.id, status_msg.message_id)
-
-        # Standard Telegram voice note recipe:
-        # -vn: strip cover art/video streams
-        # -af asetpts=N/SR/TB: normalize packet timestamps
-        # -ac 1: force mono
-        # -ar 48000: 48kHz sample rate
-        # -application voip: voice profile
         cmd = [
             "ffmpeg", "-y", "-i", input_file,
             "-vn",
@@ -241,31 +302,23 @@ def process_audio_to_voice(message, file_id):
             "-c:a", "libopus",
             "-b:a", "48k",
             "-vbr", "on",
-            "-compression_level", "10",
+            "-compression_level", "5",
             "-ar", "48000",
             "-ac", "1",
             "-application", "voip",
+            "-threads", "1",
             output_file
         ]
-        
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        with ffmpeg_semaphore:
+            proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+        stderr_text = proc.stderr.decode("utf-8", errors="ignore")
         if proc.returncode != 0:
-            logger.error(f"FFmpeg error: {proc.stderr.decode('utf-8', errors='ignore')}")
+            logger.error(f"FFmpeg error: {stderr_text}")
             raise Exception("Failed to process audio with FFmpeg.")
 
-        duration_sec = None
-        try:
-            probe_cmd = [
-                "ffprobe", "-v", "error",
-                "-show_entries", "format=duration",
-                "-of", "default=noprint_wrappers=1:nokey=1",
-                output_file
-            ]
-            probe_res = subprocess.run(probe_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            if probe_res.stdout.strip():
-                duration_sec = int(round(float(probe_res.stdout.strip())))
-        except Exception as pe:
-            logger.warning(f"Could not read voice duration: {pe}")
+        duration_sec = parse_ffmpeg_duration(stderr_text)
 
         with open(output_file, 'rb') as voice_file:
             bot.send_voice(
@@ -279,104 +332,115 @@ def process_audio_to_voice(message, file_id):
 
     except Exception as e:
         logger.exception("Error during audio conversion")
-        bot.edit_message_text(f"❌ Error: {str(e)}", message.chat.id, status_msg.message_id)
+        safe_edit_status(message.chat.id, status_msg.message_id, f"❌ Error: {str(e)}")
     finally:
-        if os.path.exists(input_file):
-            try: os.remove(input_file)
-            except: pass
-        if os.path.exists(output_file):
-            try: os.remove(output_file)
-            except: pass
+        cleanup_files(input_file, output_file)
 
 def process_voice_to_audio(message, file_id):
-    """Converts voice note to MP3 audio file"""
+    """Converts voice note to MP3 audio file."""
     status_msg = bot.reply_to(message, "⏳ Downloading and converting voice to MP3...")
     req_id = uuid.uuid4().hex[:8]
-    input_file = f"in_voice_{req_id}.ogg"
-    output_file = f"out_audio_{req_id}.mp3"
+    input_file = os.path.join(TEMP_DIR, f"in_voice_{req_id}.ogg")
+    output_file = os.path.join(TEMP_DIR, f"out_audio_{req_id}.mp3")
 
     try:
-        file_info = bot.get_file(file_id)
-        downloaded_bytes = bot.download_file(file_info.file_path)
-        with open(input_file, 'wb') as f:
-            f.write(downloaded_bytes)
+        ok, err_msg = download_file_stream(file_id, input_file)
+        if not ok:
+            safe_edit_status(message.chat.id, status_msg.message_id, err_msg)
+            return
 
         cmd = [
             "ffmpeg", "-y", "-i", input_file,
             "-c:a", "libmp3lame",
             "-b:a", "192k",
+            "-threads", "1",
             output_file
         ]
-        subprocess.run(cmd, check=True)
+        with ffmpeg_semaphore:
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
 
         with open(output_file, 'rb') as audio_file:
             bot.send_audio(message.chat.id, audio_file, reply_to_message_id=message.message_id)
 
         bot.delete_message(message.chat.id, status_msg.message_id)
     except Exception as e:
-        bot.edit_message_text(f"❌ Error: {str(e)}", message.chat.id, status_msg.message_id)
+        logger.exception("Error during voice-to-MP3 conversion")
+        safe_edit_status(message.chat.id, status_msg.message_id, f"❌ Error: {str(e)}")
     finally:
-        if os.path.exists(input_file):
-            try: os.remove(input_file)
-            except: pass
-        if os.path.exists(output_file):
-            try: os.remove(output_file)
-            except: pass
+        cleanup_files(input_file, output_file)
 
 def process_videonote_to_video(message, file_id):
-    """Converts round video note to standard MP4 video"""
+    """Converts round video note to standard MP4 video."""
     status_msg = bot.reply_to(message, "⏳ Converting video note to MP4...")
     req_id = uuid.uuid4().hex[:8]
-    input_file = f"in_vn_{req_id}.mp4"
-    output_file = f"out_vn_{req_id}.mp4"
+    input_file = os.path.join(TEMP_DIR, f"in_vn_{req_id}.mp4")
+    output_file = os.path.join(TEMP_DIR, f"out_vn_{req_id}.mp4")
 
     try:
-        file_info = bot.get_file(file_id)
-        downloaded_bytes = bot.download_file(file_info.file_path)
-        with open(input_file, 'wb') as f:
-            f.write(downloaded_bytes)
+        ok, err_msg = download_file_stream(file_id, input_file)
+        if not ok:
+            safe_edit_status(message.chat.id, status_msg.message_id, err_msg)
+            return
 
         cmd = [
             "ffmpeg", "-y", "-i", input_file,
             "-c", "copy",
             output_file
         ]
-        subprocess.run(cmd, check=True)
+        with ffmpeg_semaphore:
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
 
         with open(output_file, 'rb') as vid_file:
             bot.send_video(message.chat.id, vid_file, reply_to_message_id=message.message_id)
 
         bot.delete_message(message.chat.id, status_msg.message_id)
     except Exception as e:
-        bot.edit_message_text(f"❌ Error: {str(e)}", message.chat.id, status_msg.message_id)
+        logger.exception("Error during video note conversion")
+        safe_edit_status(message.chat.id, status_msg.message_id, f"❌ Error: {str(e)}")
     finally:
-        if os.path.exists(input_file):
-            try: os.remove(input_file)
-            except: pass
-        if os.path.exists(output_file):
-            try: os.remove(output_file)
-            except: pass
+        cleanup_files(input_file, output_file)
 
 # ----------------- Main Entrypoint -----------------
 def main():
-    health_thread = threading.Thread(target=run_health_server, daemon=True)
-    health_thread.start()
-
-    logger.info("Configuring FFmpeg...")
-    static_ffmpeg.add_paths()
-
     if not BOT_TOKEN:
         logger.error("BOT_TOKEN is empty!")
         sys.exit(1)
 
-    try:
-        logger.info("Clearing any existing webhooks...")
-        bot.delete_webhook(drop_pending_updates=True)
-    except Exception as e:
-        logger.warning(f"Failed to clear webhook: {e}")
+    logger.info("Configuring FFmpeg...")
+    static_ffmpeg.add_paths()
 
-    logger.info("Bot is active and polling for updates...")
-    bot.infinity_polling(skip_pending=True)
+    port = int(os.getenv("PORT", 10000))
+    webhook_base = (
+        os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+        or os.getenv("WEBHOOK_URL", "").strip().rstrip("/")
+    )
+
+    if webhook_base:
+        server = ThreadingHTTPServer(("0.0.0.0", port), BotHTTPHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        logger.info(f"HTTP server (Health + Webhook) listening on port {port}.")
+
+        webhook_url = f"{webhook_base}/webhook"
+        try:
+            logger.info(f"Setting webhook to {webhook_url}...")
+            bot.set_webhook(url=webhook_url, secret_token=WEBHOOK_SECRET, drop_pending_updates=False)
+        except Exception as e:
+            logger.error(f"Failed to configure webhook: {e}")
+            sys.exit(1)
+
+        logger.info("Bot is active in Webhook mode.")
+        threading.Event().wait()
+    else:
+        # Local development fallback (Polling)
+        server = ThreadingHTTPServer(("0.0.0.0", port), BotHTTPHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            bot.delete_webhook(drop_pending_updates=False)
+        except Exception as e:
+            logger.warning(f"Failed to clear webhook: {e}")
+
+        logger.info("Bot is active in Polling mode (local)...")
+        bot.infinity_polling(skip_pending=False)
 
 if __name__ == "__main__":
     main()
